@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Warehouse,
@@ -27,7 +27,7 @@ import {
 import { useLiveStore } from '@/lib/live-store';
 import { useCurrentAuth } from '@/lib/auth-store';
 import { apiClient } from '@/lib/api-client';
-import { MenuItem, Ingredient, STATIONS } from '@/lib/types';
+import { Ingredient, KitchenStation, STATIONS } from '@/lib/types';
 import { BOMDetailModal } from '@/components/bom-detail-modal';
 
 type ReportRange = 'today' | '7d' | 'all';
@@ -96,13 +96,46 @@ export default function AdminBOMPage() {
     menuItems,
     lowStockCount,
     restockIngredient,
+    updateMenuItemBOM,
   } = useLiveStore();
 
   const [activeTab, setActiveTab] = useState<'bom' | 'stock' | 'audit' | 'branches'>('bom');
-  const [selectedDishForBOM, setSelectedDishForBOM] = useState<MenuItem | null>(null);
+  const [selectedDishIdForBOM, setSelectedDishIdForBOM] = useState<string | null>(null);
+  const [bomSearchFilter, setBomSearchFilter] = useState<string>('');
+  const [bomStationFilter, setBomStationFilter] = useState<'all' | KitchenStation>('all');
   const [restockModalIng, setRestockModalIng] = useState<Ingredient | null>(null);
   const [restockAmount, setRestockAmount] = useState<number>(1000);
   const [searchFilter, setSearchFilter] = useState<string>('');
+
+  // Map O(1) tra cứu nguyên liệu chi nhánh hiện tại để tối ưu tốc độ render thẻ BOM
+  const branchIngredientMap = useMemo(
+    () => new Map(currentBranchIngredients.map((i) => [i.id, i])),
+    [currentBranchIngredients],
+  );
+
+  // Derive món đang mở trong Modal từ store mới nhất (tự đồng bộ sau khi lưu BOM hoặc nhập kho)
+  const selectedDishForBOM = useMemo(
+    () => (selectedDishIdForBOM ? menuItems.find((m) => m.id === selectedDishIdForBOM) || null : null),
+    [menuItems, selectedDishIdForBOM],
+  );
+
+  // Thống kê thực tế số món đã cấu hình BOM
+  const dishesWithBomCount = useMemo(
+    () => menuItems.filter((m) => m.bom.length > 0).length,
+    [menuItems],
+  );
+  const bomCoveragePercent =
+    menuItems.length > 0 ? Math.round((dishesWithBomCount / menuItems.length) * 100) : 0;
+
+  // Danh sách món đã lọc theo tên và trạm bếp ở tab BOM
+  const filteredBomMenuItems = useMemo(() => {
+    const q = bomSearchFilter.trim().toLowerCase();
+    return menuItems.filter((dish) => {
+      if (bomStationFilter !== 'all' && dish.station !== bomStationFilter) return false;
+      if (q && !dish.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [menuItems, bomSearchFilter, bomStationFilter]);
 
   // State báo cáo doanh thu chi nhánh & thống kê toàn hệ thống (Read-Only)
   const [dailyReport, setDailyReport] = useState<DailyReportData | null>(null);
@@ -320,10 +353,10 @@ export default function AdminBOMPage() {
               <Layers className="w-4 h-4 text-amber-400" />
             </div>
             <strong className="text-xl font-black text-white">
-              {menuItems.length} món
+              {dishesWithBomCount}/{menuItems.length} món
             </strong>
             <span className="text-[10px] text-slate-500 block mt-1">
-              100% liên kết tự động trừ kho
+              {bomCoveragePercent}% liên kết tự động trừ kho
             </span>
           </div>
 
@@ -413,7 +446,7 @@ export default function AdminBOMPage() {
         {/* TAB 1: CÔNG THỨC ĐỊNH LƯỢNG BOM (Điểm mới 4) */}
         {activeTab === 'bom' && (
           <div>
-            <div className="p-4 rounded-3xl bg-amber-500/10 border border-amber-500/20 mb-6 flex items-start gap-3 text-xs text-amber-300">
+            <div className="p-4 rounded-3xl bg-amber-500/10 border border-amber-500/20 mb-5 flex items-start gap-3 text-xs text-amber-300">
               <Sparkles className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
               <div>
                 <strong className="block text-amber-400 font-bold mb-0.5">
@@ -424,9 +457,64 @@ export default function AdminBOMPage() {
               </div>
             </div>
 
+            {/* Bộ lọc nhanh theo tên món & trạm bếp */}
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+              <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-2xl px-3 py-1.5 w-full sm:w-72">
+                <Search className="w-4 h-4 text-slate-500 shrink-0" />
+                <input
+                  type="text"
+                  value={bomSearchFilter}
+                  onChange={(e) => setBomSearchFilter(e.target.value)}
+                  placeholder="Tìm món ăn theo tên..."
+                  className="bg-transparent text-xs text-white placeholder:text-slate-500 focus:outline-none w-full"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
+                {(
+                  [
+                    { key: 'all', label: 'Tất cả' },
+                    { key: 'hot', label: STATIONS.hot.name },
+                    { key: 'cold', label: STATIONS.cold.name },
+                    { key: 'bar', label: STATIONS.bar.name },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setBomStationFilter(opt.key)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                      bomStationFilter === opt.key
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {menuItems.map((dish) => {
-                const station = STATIONS[dish.station];
+              {filteredBomMenuItems.map((dish) => {
+                const station = STATIONS[dish.station] || STATIONS.hot;
+                const dishMaxPortions =
+                  dish.bom.length === 0
+                    ? null
+                    : Math.min(
+                        ...dish.bom.map((b) => {
+                          const ing = branchIngredientMap.get(b.ingredientId);
+                          if (!ing || b.quantity <= 0) return 0;
+                          return Math.floor(ing.stock / b.quantity);
+                        }),
+                      );
+                const dishCogs = dish.bom.reduce((sum, b) => {
+                  const ing = branchIngredientMap.get(b.ingredientId);
+                  return ing ? sum + b.quantity * ing.costPrice : sum;
+                }, 0);
+                const toppingsWithBomCount = (dish.options?.toppings || []).filter(
+                  (t) => (t.bom && t.bom.length > 0) || (t.ingredientId && t.quantity),
+                ).length;
 
                 return (
                   <div
@@ -434,11 +522,18 @@ export default function AdminBOMPage() {
                     className="p-5 rounded-3xl bg-slate-900 border border-slate-800 hover:border-slate-700 flex flex-col justify-between shadow-lg"
                   >
                     <div>
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase bg-slate-800 text-amber-400 border border-slate-700">
-                          {station.name}
-                        </span>
-                        <span className="font-mono font-bold text-xs text-white">
+                      <div className="flex items-center justify-between mb-2 gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-bold uppercase bg-slate-800 text-amber-400 border border-slate-700">
+                            {station.name}
+                          </span>
+                          {toppingsWithBomCount > 0 && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
+                              +{toppingsWithBomCount} Topping BOM
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono font-bold text-xs text-white shrink-0">
                           {dish.price.toLocaleString('vi-VN')} đ
                         </span>
                       </div>
@@ -446,30 +541,65 @@ export default function AdminBOMPage() {
                       <h3 className="font-bold text-sm text-white mb-2">{dish.name}</h3>
 
                       {/* Tóm tắt định lượng */}
-                      <div className="bg-slate-950 p-3 rounded-2xl border border-slate-800/80 space-y-1.5 text-xs mb-4">
-                        <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider block">
-                          Định lượng 1 suất gồm:
-                        </span>
-                        {dish.bom.map((b) => {
-                          const ing = currentBranchIngredients.find((i) => i.id === b.ingredientId);
-                          if (!ing) return null;
-                          return (
-                            <div key={b.ingredientId} className="flex justify-between text-[11px]">
-                              <span className="text-slate-300">• {ing.name}</span>
-                              <strong className="text-amber-400">
-                                {b.quantity} {ing.unit}
-                              </strong>
-                            </div>
-                          );
-                        })}
+                      <div className="bg-slate-950 p-3 rounded-2xl border border-slate-800/80 space-y-1.5 text-xs mb-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">
+                            Định lượng 1 suất gồm:
+                          </span>
+                          {dishMaxPortions !== null && (
+                            <span
+                              className={`text-[10px] font-mono font-bold ${
+                                dishMaxPortions <= 5 ? 'text-rose-400' : 'text-emerald-400'
+                              }`}
+                            >
+                              ~{dishMaxPortions} suất
+                            </span>
+                          )}
+                        </div>
+
+                        {dish.bom.length === 0 ? (
+                          <p className="text-[11px] italic text-slate-500 py-1">
+                            Chưa cấu hình công thức định lượng
+                          </p>
+                        ) : (
+                          dish.bom.map((b) => {
+                            const ing = branchIngredientMap.get(b.ingredientId);
+                            const name = ing?.name || b.ingredientName || b.ingredientId;
+                            const unit = ing?.unit || b.unit || '';
+                            const isLow = ing ? ing.stock <= ing.minThreshold : false;
+
+                            return (
+                              <div key={b.ingredientId} className="flex justify-between gap-2 text-[11px]">
+                                <span className={`truncate ${isLow ? 'text-rose-300' : 'text-slate-300'}`}>
+                                  • {name}
+                                  {!ing && (
+                                    <span className="ml-1 text-[9px] text-amber-400">(Chưa có kho)</span>
+                                  )}
+                                </span>
+                                <strong className="text-amber-400 font-mono shrink-0">
+                                  {b.quantity} {unit}
+                                </strong>
+                              </div>
+                            );
+                          })
+                        )}
+
+                        {dish.bom.length > 0 && dishCogs > 0 && (
+                          <div className="pt-1.5 mt-1 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400">
+                            <span>Giá vốn ước tính (COGS):</span>
+                            <strong className="text-emerald-400 font-mono">
+                              {Math.round(dishCogs).toLocaleString('vi-VN')} đ
+                            </strong>
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     <button
-                      onClick={() => setSelectedDishForBOM(dish)}
+                      onClick={() => setSelectedDishIdForBOM(dish.id)}
                       className="w-full py-2.5 rounded-2xl bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-slate-200 font-bold text-xs transition-colors flex items-center justify-center gap-1 cursor-pointer"
                     >
-                      <span>Xem Chi Tiết Công Thức BOM</span>
+                      <span>Xem &amp; Sửa Công Thức BOM</span>
                       <ChevronRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
@@ -944,13 +1074,17 @@ export default function AdminBOMPage() {
         )}
       </div>
 
-      {/* Modal Xem BOM chi tiết */}
-      <BOMDetailModal
-        isOpen={!!selectedDishForBOM}
-        onClose={() => setSelectedDishForBOM(null)}
-        menuItem={selectedDishForBOM}
-        ingredients={currentBranchIngredients}
-      />
+      {/* Modal Xem & Chỉnh sửa BOM chi tiết (key theo dish.id giúp reset state sạch, không gây cascading render) */}
+      {selectedDishForBOM && (
+        <BOMDetailModal
+          key={selectedDishForBOM.id}
+          isOpen
+          onClose={() => setSelectedDishIdForBOM(null)}
+          menuItem={selectedDishForBOM}
+          ingredients={currentBranchIngredients}
+          onSaveBOM={updateMenuItemBOM}
+        />
+      )}
 
       {/* Modal Nhập kho */}
       {restockModalIng && (

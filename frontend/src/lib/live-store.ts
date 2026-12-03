@@ -160,6 +160,8 @@ interface LiveStoreState {
   setBranch: (branchId: string) => void;
   fetchTablesOnly: (branchId: string) => Promise<void>;
   debouncedFetchTables: (branchId: string) => void;
+  fetchInventoryOnly: (branchId: string) => Promise<void>;
+  debouncedFetchInventory: (branchId: string) => void;
   fetchBackendData: (branchId: string) => Promise<void>;
   refreshBackend: () => Promise<void>;
 
@@ -208,7 +210,18 @@ interface LiveStoreState {
 
 // Biến singleton giữ kết nối và debounce
 let isSocketSubscribed = false;
+let isAuthEventSubscribed = false;
 let debounceTablesTimer: NodeJS.Timeout | null = null;
+let debounceInventoryTimer: NodeJS.Timeout | null = null;
+
+function hasStaffAccessToken(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return !!localStorage.getItem('pos_kds_access_token');
+  } catch {
+    return false;
+  }
+}
 
 export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
   currentBranchId: 'branch-1',
@@ -264,10 +277,16 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
 
       socket.on('order_item:status_updated', (item: any) => {
         get().handleItemStatusUpdated(item);
+        if ((item?.status || '').toUpperCase() === 'READY' && hasStaffAccessToken()) {
+          get().debouncedFetchInventory(get().currentBranchId);
+        }
       });
 
       socket.on('order_items:batch_updated', (payload: any) => {
         get().handleBatchItemsUpdated(payload);
+        if (hasStaffAccessToken()) {
+          get().debouncedFetchInventory(get().currentBranchId);
+        }
       });
 
       socket.on('order:placed', (data: any) => {
@@ -296,6 +315,22 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
       socket.on('menu:availability_updated', (payload: any) => {
         console.log('⚡ Socket [menu:availability_updated]:', payload);
         get().handleMenuAvailabilityUpdated(payload);
+      });
+
+      socket.on('inventory:low_stock', () => {
+        if (hasStaffAccessToken()) {
+          get().debouncedFetchInventory(get().currentBranchId);
+        }
+      });
+    }
+
+    // 3. Tự động đồng bộ kho & nhật ký ngay khi phiên đăng nhập thay đổi
+    if (typeof window !== 'undefined' && !isAuthEventSubscribed) {
+      isAuthEventSubscribed = true;
+      window.addEventListener('auth-session-updated', () => {
+        if (hasStaffAccessToken()) {
+          get().fetchInventoryOnly(get().currentBranchId);
+        }
       });
     }
   },
@@ -333,11 +368,78 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
     }, 300);
   },
 
-  /** Tải toàn diện hệ thống khi mở app hoặc đổi chi nhánh */
+  /** Tải riêng tồn kho và nhật ký biến động kho song song (nhẹ, không tải lại bàn/thực đơn) */
+  fetchInventoryOnly: async (branchId: string) => {
+    if (!hasStaffAccessToken()) return;
+    try {
+      const [invRes, auditRes] = await Promise.all([
+        apiClient.get(`/inventory?branchId=${branchId}`).catch(() => null),
+        apiClient.get(`/inventory/audit-logs?branchId=${branchId}`).catch(() => null),
+      ]);
+
+      const nextPatch: Partial<LiveStoreState> = {};
+
+      if (invRes?.success && Array.isArray(invRes.data)) {
+        nextPatch.ingredients = invRes.data.map((inv: any) => ({
+          id: inv.ingredientId,
+          branchId: inv.branchId,
+          name: inv.name,
+          unit: inv.unit,
+          stock: Number(inv.currentStock),
+          minThreshold: Number(inv.minSafetyStock),
+          costPrice: Number(inv.costPrice),
+          supplier: inv.supplier,
+          lastRestockedAt: inv.lastRestockedAt,
+        }));
+      }
+
+      if (auditRes?.success && Array.isArray(auditRes.data)) {
+        nextPatch.auditLogs = auditRes.data.map((a: any) => ({
+          id: a.id,
+          branchId: a.branchId,
+          ingredientId: a.ingredientId,
+          ingredientName: a.ingredient?.name || '',
+          amountDeducted: Number(a.amountDeducted),
+          unit: a.ingredient?.baseUnit || 'g',
+          remainingStock: Number(a.remainingStock),
+          orderId: a.orderItemId || '',
+          orderItemName: a.orderItem?.product?.name || '',
+          reason: a.reason,
+          createdAt: a.createdAt,
+        }));
+      }
+
+      if (Object.keys(nextPatch).length > 0) {
+        set(nextPatch);
+      }
+    } catch (err) {
+      console.warn('Lỗi fetchInventoryOnly:', err);
+    }
+  },
+
+  /** Debounce 350ms đồng bộ kho sau khi KDS hoàn tất nhiều món liên tiếp */
+  debouncedFetchInventory: (branchId: string) => {
+    if (debounceInventoryTimer) clearTimeout(debounceInventoryTimer);
+    debounceInventoryTimer = setTimeout(() => {
+      get().fetchInventoryOnly(branchId);
+    }, 350);
+  },
+
+  /** Tải toàn diện hệ thống song song (1 round-trip thay vì 5 tuần tự) */
   fetchBackendData: async (branchId: string) => {
     try {
-      // 1. Tải chi nhánh
-      const branchRes = await apiClient.get('/branches').catch(() => null);
+      const hasStaffToken = hasStaffAccessToken();
+
+      // Gọi toàn bộ API độc lập song song để tối ưu thời gian phản hồi
+      const [branchRes, tableRes, menuRes, invRes, auditRes] = await Promise.all([
+        apiClient.get('/branches').catch(() => null),
+        apiClient.get(`/tables?branchId=${branchId}`).catch(() => null),
+        apiClient.get('/menu').catch(() => null),
+        hasStaffToken ? apiClient.get(`/inventory?branchId=${branchId}`).catch(() => null) : Promise.resolve(null),
+        hasStaffToken ? apiClient.get(`/inventory/audit-logs?branchId=${branchId}`).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      // 1. Chi nhánh
       let branches = get().branches;
       if (branchRes?.success && Array.isArray(branchRes.data) && branchRes.data.length > 0) {
         branches = branchRes.data.map((b: any) => ({
@@ -351,8 +453,7 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
         }));
       }
 
-      // 2. Tải sơ đồ bàn và đơn
-      const tableRes = await apiClient.get(`/tables?branchId=${branchId}`).catch(() => null);
+      // 2. Sơ đồ bàn và đơn
       let tables = get().tables;
       let backendOrders = get().orders;
       if (tableRes?.success && Array.isArray(tableRes.data)) {
@@ -363,15 +464,21 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
         }
       }
 
-      // 3. Tải thực đơn (Chỉ tải nếu chưa có để tối ưu mạng)
+      // 3. Thực đơn + Định lượng BOM món chính & BOM Topping
       let menuItems = get().menuItems;
-      const menuRes = await apiClient.get('/menu').catch(() => null);
       if (menuRes?.success && Array.isArray(menuRes.data)) {
         menuItems = menuRes.data.map((m: any) => {
           const allModGroups = Array.isArray(m.modifiers) ? m.modifiers : [];
           const sizes: { id?: string; name: string; extraPrice: number }[] = [];
           const spicyLevels: string[] = [];
-          const toppings: { id?: string; name: string; price: number }[] = [];
+          const toppings: {
+            id?: string;
+            name: string;
+            price: number;
+            ingredientId?: string;
+            quantity?: number;
+            bom?: MenuItem['bom'];
+          }[] = [];
 
           for (const mg of allModGroups) {
             const groupName = (mg.modifierGroup?.name || '').toLowerCase();
@@ -383,9 +490,24 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
             } else if (groupName.includes('cay') || groupName.includes('đường')) {
               groupItems.forEach((it: any) => spicyLevels.push(it.name));
             } else {
-              groupItems.forEach((it: any) =>
-                toppings.push({ id: it.id, name: it.name, price: Number(it.extraPrice) }),
-              );
+              groupItems.forEach((it: any) => {
+                const modBom = Array.isArray(it.recipes)
+                  ? it.recipes.map((r: any) => ({
+                      ingredientId: r.ingredientId,
+                      quantity: Number(r.amountNeeded),
+                      ingredientName: r.ingredient?.name,
+                      unit: r.ingredient?.baseUnit,
+                    }))
+                  : [];
+                toppings.push({
+                  id: it.id,
+                  name: it.name,
+                  price: Number(it.extraPrice),
+                  ingredientId: modBom[0]?.ingredientId,
+                  quantity: modBom[0]?.quantity,
+                  bom: modBom.length > 0 ? modBom : undefined,
+                });
+              });
             }
           }
 
@@ -399,7 +521,14 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
             image: m.pictureLink || '',
             isAvailable: m.isAvailable,
             standardPrepMinutes: m.standardPrepMinutes || 15,
-            bom: m.recipes ? m.recipes.map((r: any) => ({ ingredientId: r.ingredientId, quantity: Number(r.amountNeeded) })) : [],
+            bom: Array.isArray(m.recipes)
+              ? m.recipes.map((r: any) => ({
+                  ingredientId: r.ingredientId,
+                  quantity: Number(r.amountNeeded),
+                  ingredientName: r.ingredient?.name,
+                  unit: r.ingredient?.baseUnit,
+                }))
+              : [],
             options: {
               ...(sizes.length > 0 ? { sizes } : {}),
               ...(spicyLevels.length > 0 ? { spicyLevels } : {}),
@@ -409,34 +538,25 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
         });
       }
 
-      // 4. Chỉ tải tồn kho nếu là nhân viên
-      let hasStaffToken = false;
-      if (typeof window !== 'undefined') {
-        try {
-          hasStaffToken = !!localStorage.getItem('pos_kds_access_token');
-        } catch {}
-      }
-
+      // 4. Tồn kho & Nhật ký biến động kho (chỉ cho nhân viên đã đăng nhập)
       let ingredients = get().ingredients;
       let auditLogs = get().auditLogs;
 
       if (hasStaffToken) {
-        const invRes = await apiClient.get(`/inventory?branchId=${branchId}`).catch(() => null);
         if (invRes?.success && Array.isArray(invRes.data)) {
           ingredients = invRes.data.map((inv: any) => ({
             id: inv.ingredientId,
             branchId: inv.branchId,
             name: inv.name,
             unit: inv.unit,
-            stock: inv.currentStock,
-            minThreshold: inv.minSafetyStock,
-            costPrice: inv.costPrice,
+            stock: Number(inv.currentStock),
+            minThreshold: Number(inv.minSafetyStock),
+            costPrice: Number(inv.costPrice),
             supplier: inv.supplier,
             lastRestockedAt: inv.lastRestockedAt,
           }));
         }
 
-        const auditRes = await apiClient.get(`/inventory/audit-logs?branchId=${branchId}`).catch(() => null);
         if (auditRes?.success && Array.isArray(auditRes.data)) {
           auditLogs = auditRes.data.map((a: any) => ({
             id: a.id,
@@ -1045,7 +1165,7 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
         items: [{ ingredientId, quantity: amount, costPrice }],
         note: 'Nhập kho từ giao diện Quản trị',
       });
-      get().fetchBackendData(get().currentBranchId);
+      await get().fetchInventoryOnly(get().currentBranchId);
     } catch (err: any) {
       console.warn('Lỗi restock backend:', err.message);
       throw err;
@@ -1054,13 +1174,30 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
 
   updateMenuItemBOM: async (menuItemId: string, newBOM: MenuItem['bom']) => {
     try {
-      await apiClient.put(`/bom/product/${menuItemId}`, {
+      const res = await apiClient.put(`/bom/product/${menuItemId}`, {
         recipes: newBOM.map((b) => ({
           ingredientId: b.ingredientId,
-          amountNeeded: b.quantity,
+          amountNeeded: Number(b.quantity),
         })),
       });
-      get().fetchBackendData(get().currentBranchId);
+
+      const returnedRecipes = res?.data?.recipes;
+      if (Array.isArray(returnedRecipes)) {
+        const normalizedBom: MenuItem['bom'] = returnedRecipes.map((r: any) => ({
+          ingredientId: r.ingredientId,
+          quantity: Number(r.amountNeeded),
+          ingredientName: r.ingredientName,
+          unit: r.unit,
+        }));
+
+        set((state) => ({
+          menuItems: state.menuItems.map((m) =>
+            m.id === menuItemId ? { ...m, bom: normalizedBom } : m,
+          ),
+        }));
+      } else {
+        await get().fetchBackendData(get().currentBranchId);
+      }
     } catch (err: any) {
       console.warn('Lỗi cập nhật BOM backend:', err.message);
       throw err;

@@ -5,6 +5,8 @@ import { UpdateRecipeDto } from './dto/update-recipe.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import type { AuthUser } from '../../common/interfaces/auth.interface';
 import { Role } from '@prisma/client';
 
 @ApiTags('6. Inventory & BOM (Tồn kho & Định lượng)')
@@ -22,12 +24,13 @@ export class BomController {
 
   @ApiOperation({ summary: 'Cấu hình / Cập nhật công thức định lượng BOM của món ăn' })
   @Put('product/:id')
-  @Roles(Role.ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER)
   async updateProductRecipe(
     @Param('id') id: string,
     @Body() dto: UpdateRecipeDto,
+    @CurrentUser() user: AuthUser,
   ) {
-    return this.bomService.updateProductRecipe(id, dto);
+    return this.bomService.updateProductRecipe(id, dto, user?.branchId ?? undefined);
   }
 
   @ApiOperation({ summary: 'Xem công thức định lượng của tùy chọn Topping' })
@@ -38,7 +41,7 @@ export class BomController {
 
   @ApiOperation({ summary: 'Cập nhật định lượng của tùy chọn Topping' })
   @Put('modifier/:id')
-  @Roles(Role.ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER)
   async updateModifierRecipe(
     @Param('id') id: string,
     @Body() dto: UpdateRecipeDto,

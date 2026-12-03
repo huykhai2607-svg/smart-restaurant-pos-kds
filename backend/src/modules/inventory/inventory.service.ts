@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RestockDto } from './dto/restock.dto';
@@ -10,6 +11,7 @@ import { CreateIngredientDto } from './dto/create-ingredient.dto';
 import { UpdateSafetyStockDto } from './dto/update-safety-stock.dto';
 import { Prisma } from '@prisma/client';
 import { EventsGateway } from '../events/events.gateway';
+import { MenuService } from '../menu/menu.service';
 
 export interface DeductIngredientRequirement {
   ingredientId: string;
@@ -25,6 +27,7 @@ export class InventoryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly eventsGateway: EventsGateway,
+    @Optional() private readonly menuService?: MenuService,
   ) {}
 
   /**
@@ -129,6 +132,7 @@ export class InventoryService {
     }
 
     if (updates.length > 0) {
+      this.menuService?.invalidateMenuCache();
       this.eventsGateway.emitMenuAvailabilityUpdated({
         branchId,
         updates,

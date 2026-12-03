@@ -65,6 +65,8 @@ export interface RestaurantTable {
 export interface BOMItem {
   ingredientId: string;
   quantity: number; // Định lượng cần cho 1 suất
+  ingredientName?: string; // Fallback tên nguyên liệu từ Backend /menu
+  unit?: IngredientUnit | string; // Fallback đơn vị từ Backend /menu
 }
 
 export interface MenuItem {
@@ -81,7 +83,14 @@ export interface MenuItem {
   options?: {
     spicyLevels?: string[];
     sizes?: { id?: string; name: string; extraPrice: number }[];
-    toppings?: { id?: string; name: string; price: number; ingredientId?: string; quantity?: number }[];
+    toppings?: {
+      id?: string;
+      name: string;
+      price: number;
+      ingredientId?: string;
+      quantity?: number;
+      bom?: BOMItem[];
+    }[];
   };
 }
 
