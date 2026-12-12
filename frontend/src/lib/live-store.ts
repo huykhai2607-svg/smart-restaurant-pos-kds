@@ -152,6 +152,7 @@ interface LiveStoreState {
   auditLogs: InventoryAuditLog[];
   paymentRequests: PaymentRequest[];
   isBackendConnected: boolean;
+  isBackendSynced: boolean;
   isSocketConnected: boolean;
   isInitialized: boolean;
 
@@ -233,6 +234,7 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
   auditLogs: [],
   paymentRequests: [],
   isBackendConnected: false,
+  isBackendSynced: false,
   isSocketConnected: false,
   isInitialized: false,
 
@@ -467,7 +469,73 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
       // 3. Thực đơn + Định lượng BOM món chính & BOM Topping
       let menuItems = get().menuItems;
       if (menuRes?.success && Array.isArray(menuRes.data)) {
-        menuItems = menuRes.data.map((m: any) => {
+        const rawMenu: any[] = menuRes.data;
+
+        // Fallback an toàn: nếu Backend trả về /menu chưa đính kèm `recipes` (lệch phiên bản deploy),
+        // tự động tải song song từ /menu/products/:id để không bao giờ ghi đè xóa trắng BOM thành [].
+        const missingRecipeProducts = rawMenu.filter((m) => !Array.isArray(m.recipes));
+        const fallbackProductRecipes = new Map<string, any[]>();
+        const fallbackModifierRecipes = new Map<string, any[]>();
+
+        if (missingRecipeProducts.length > 0) {
+          const detailResults = await Promise.all(
+            missingRecipeProducts.map((m) =>
+              apiClient
+                .get(`/menu/products/${m.id}`)
+                .then((res) => ({ id: m.id, data: res?.success ? res.data : null }))
+                .catch(() => ({ id: m.id, data: null })),
+            ),
+          );
+          for (const item of detailResults) {
+            if (Array.isArray(item.data?.recipes)) {
+              fallbackProductRecipes.set(item.id, item.data.recipes);
+            }
+          }
+
+          // Nếu có staff token, đồng bộ thêm BOM của Topping khi /menu chưa đính kèm modifier recipes
+          if (hasStaffToken) {
+            const missingToppingIds = new Set<string>();
+            for (const m of rawMenu) {
+              const modGroups = Array.isArray(m.modifiers) ? m.modifiers : [];
+              for (const mg of modGroups) {
+                const groupName = (mg.modifierGroup?.name || '').toLowerCase();
+                if (
+                  groupName.includes('kích cỡ') ||
+                  groupName.includes('size') ||
+                  groupName.includes('cay') ||
+                  groupName.includes('đường')
+                ) {
+                  continue;
+                }
+                for (const it of mg.modifierGroup?.items || []) {
+                  if (it?.id && !Array.isArray(it.recipes)) {
+                    missingToppingIds.add(it.id);
+                  }
+                }
+              }
+            }
+
+            if (missingToppingIds.size > 0) {
+              const modResults = await Promise.all(
+                Array.from(missingToppingIds).map((modId) =>
+                  apiClient
+                    .get(`/bom/modifier/${modId}`)
+                    .then((res) => ({ id: modId, recipes: res?.success ? res.data?.recipes : null }))
+                    .catch(() => ({ id: modId, recipes: null })),
+                ),
+              );
+              for (const mr of modResults) {
+                if (Array.isArray(mr.recipes)) {
+                  fallbackModifierRecipes.set(mr.id, mr.recipes);
+                }
+              }
+            }
+          }
+        }
+
+        const previousMenuMap = new Map(get().menuItems.map((item) => [item.id, item]));
+
+        menuItems = rawMenu.map((m: any) => {
           const allModGroups = Array.isArray(m.modifiers) ? m.modifiers : [];
           const sizes: { id?: string; name: string; extraPrice: number }[] = [];
           const spicyLevels: string[] = [];
@@ -491,12 +559,15 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
               groupItems.forEach((it: any) => spicyLevels.push(it.name));
             } else {
               groupItems.forEach((it: any) => {
-                const modBom = Array.isArray(it.recipes)
-                  ? it.recipes.map((r: any) => ({
+                const rawModRecipes = Array.isArray(it.recipes)
+                  ? it.recipes
+                  : fallbackModifierRecipes.get(it.id);
+                const modBom = Array.isArray(rawModRecipes)
+                  ? rawModRecipes.map((r: any) => ({
                       ingredientId: r.ingredientId,
                       quantity: Number(r.amountNeeded),
-                      ingredientName: r.ingredient?.name,
-                      unit: r.ingredient?.baseUnit,
+                      ingredientName: r.ingredient?.name || r.ingredientName,
+                      unit: r.ingredient?.baseUnit || r.unit,
                     }))
                   : [];
                 toppings.push({
@@ -511,6 +582,19 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
             }
           }
 
+          const resolvedRawRecipes = Array.isArray(m.recipes)
+            ? m.recipes
+            : fallbackProductRecipes.get(m.id);
+
+          const resolvedBom: MenuItem['bom'] = Array.isArray(resolvedRawRecipes)
+            ? resolvedRawRecipes.map((r: any) => ({
+                ingredientId: r.ingredientId,
+                quantity: Number(r.amountNeeded),
+                ingredientName: r.ingredient?.name || r.ingredientName,
+                unit: r.ingredient?.baseUnit || r.unit,
+              }))
+            : previousMenuMap.get(m.id)?.bom || [];
+
           return {
             id: m.id,
             name: m.name,
@@ -521,14 +605,7 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
             image: m.pictureLink || '',
             isAvailable: m.isAvailable,
             standardPrepMinutes: m.standardPrepMinutes || 15,
-            bom: Array.isArray(m.recipes)
-              ? m.recipes.map((r: any) => ({
-                  ingredientId: r.ingredientId,
-                  quantity: Number(r.amountNeeded),
-                  ingredientName: r.ingredient?.name,
-                  unit: r.ingredient?.baseUnit,
-                }))
-              : [],
+            bom: resolvedBom,
             options: {
               ...(sizes.length > 0 ? { sizes } : {}),
               ...(spicyLevels.length > 0 ? { spicyLevels } : {}),
@@ -583,9 +660,11 @@ export const useLiveStoreBase = create<LiveStoreState>((set, get) => ({
         ingredients,
         auditLogs,
         isBackendConnected: true,
+        isBackendSynced: true,
       });
     } catch (err) {
       console.warn('Không thể nạp dữ liệu từ backend, sử dụng state offline:', err);
+      set({ isBackendSynced: true });
     }
   },
 

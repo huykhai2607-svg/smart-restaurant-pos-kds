@@ -4,29 +4,43 @@ import { PrismaService } from '../../prisma/prisma.service';
 
 export type ReportRange = 'today' | '7d' | 'all';
 
+const VN_TZ_OFFSET_MS = 7 * 60 * 60 * 1000;
+
 @Injectable()
 export class ReportsService {
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Chuyển mốc ngày về lịch tường Việt Nam (UTC+7), độc lập với múi giờ UTC của server cloud */
+  private getVietnamDateParts(dateStr?: string): { year: number; month: number; day: number } {
+    if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
+      const [y, m, d] = dateStr.trim().split('-').map(Number);
+      return { year: y, month: m - 1, day: d };
+    }
+    const base = dateStr ? new Date(dateStr) : new Date();
+    const safeBase = Number.isNaN(base.getTime()) ? new Date() : base;
+    const vnShifted = new Date(safeBase.getTime() + VN_TZ_OFFSET_MS);
+    return {
+      year: vnShifted.getUTCFullYear(),
+      month: vnShifted.getUTCMonth(),
+      day: vnShifted.getUTCDate(),
+    };
+  }
 
   private buildPaidAtFilter(dateStr?: string, range: ReportRange = 'today') {
     if (range === 'all') {
       return undefined;
     }
 
+    const { year, month, day } = this.getVietnamDateParts(dateStr);
+
     if (range === '7d') {
-      const end = new Date();
-      end.setHours(23, 59, 59, 999);
-      const start = new Date();
-      start.setDate(start.getDate() - 6);
-      start.setHours(0, 0, 0, 0);
+      const start = new Date(Date.UTC(year, month, day - 6, 0, 0, 0, 0) - VN_TZ_OFFSET_MS);
+      const end = new Date(Date.UTC(year, month, day, 23, 59, 59, 999) - VN_TZ_OFFSET_MS);
       return { gte: start, lte: end };
     }
 
-    const targetDate = dateStr ? new Date(dateStr) : new Date();
-    const startOfDay = new Date(targetDate);
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(targetDate);
-    endOfDay.setHours(23, 59, 59, 999);
+    const startOfDay = new Date(Date.UTC(year, month, day, 0, 0, 0, 0) - VN_TZ_OFFSET_MS);
+    const endOfDay = new Date(Date.UTC(year, month, day, 23, 59, 59, 999) - VN_TZ_OFFSET_MS);
     return { gte: startOfDay, lte: endOfDay };
   }
 
@@ -121,11 +135,14 @@ export class ReportsService {
     const averageOrderValue =
       totalInvoices > 0 ? Math.round(totalRevenue / totalInvoices) : 0;
 
+    const { year, month, day } = this.getVietnamDateParts(dateStr);
+    const reportDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
     return {
       branchId,
       branchName: branch.name,
       range,
-      reportDate: (dateStr ? new Date(dateStr) : new Date()).toISOString().split('T')[0],
+      reportDate,
       totalRevenue,
       totalInvoices,
       averageOrderValue,

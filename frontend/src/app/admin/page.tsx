@@ -95,6 +95,7 @@ export default function AdminBOMPage() {
     currentBranchAuditLogs,
     menuItems,
     lowStockCount,
+    isBackendSynced,
     restockIngredient,
     updateMenuItemBOM,
   } = useLiveStore();
@@ -353,10 +354,12 @@ export default function AdminBOMPage() {
               <Layers className="w-4 h-4 text-amber-400" />
             </div>
             <strong className="text-xl font-black text-white">
-              {dishesWithBomCount}/{menuItems.length} món
+              {isBackendSynced ? `${dishesWithBomCount}/${menuItems.length} món` : 'Đang đồng bộ...'}
             </strong>
             <span className="text-[10px] text-slate-500 block mt-1">
-              {bomCoveragePercent}% liên kết tự động trừ kho
+              {isBackendSynced
+                ? `${bomCoveragePercent}% liên kết tự động trừ kho`
+                : 'Đang tải công thức định lượng từ máy chủ'}
             </span>
           </div>
 
@@ -495,8 +498,31 @@ export default function AdminBOMPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredBomMenuItems.map((dish) => {
+            {!isBackendSynced ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {Array.from({ length: 6 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="p-5 rounded-3xl bg-slate-900 border border-slate-800 animate-pulse space-y-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="h-4 w-20 rounded-full bg-slate-800" />
+                      <div className="h-4 w-16 rounded bg-slate-800" />
+                    </div>
+                    <div className="h-5 w-3/4 rounded bg-slate-800" />
+                    <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800/80 space-y-2">
+                      <div className="h-3 w-1/2 rounded bg-slate-800" />
+                      <div className="h-3 w-full rounded bg-slate-800/80" />
+                      <div className="h-3 w-5/6 rounded bg-slate-800/80" />
+                      <div className="h-3 w-2/3 rounded bg-slate-800/80" />
+                    </div>
+                    <div className="h-9 w-full rounded-2xl bg-slate-800" />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {filteredBomMenuItems.map((dish) => {
                 const station = STATIONS[dish.station] || STATIONS.hot;
                 const dishMaxPortions =
                   dish.bom.length === 0
@@ -605,7 +631,8 @@ export default function AdminBOMPage() {
                   </div>
                 );
               })}
-            </div>
+              </div>
+            )}
           </div>
         )}
 

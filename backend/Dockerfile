@@ -15,9 +15,9 @@ RUN npm install --legacy-peer-deps
 
 COPY . .
 
-# Generate Prisma Client & Build
+# Generate Prisma Client & Build sạch hoàn toàn (tránh stale incremental cache)
 RUN npx prisma generate
-RUN npm run build
+RUN rm -rf dist tsconfig.build.tsbuildinfo && npm run build
 
 # Stage chạy Production
 FROM node:20-alpine AS runner
