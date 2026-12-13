@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Warehouse,
@@ -143,6 +143,11 @@ export default function AdminBOMPage() {
   const [reportRange, setReportRange] = useState<ReportRange>('all');
   const [systemOverview, setSystemOverview] = useState<SystemOverviewData | null>(null);
   const [isLoadingOverview, setIsLoadingOverview] = useState(false);
+  const [overviewError, setOverviewError] = useState<{
+    status?: number;
+    message: string;
+  } | null>(null);
+  const overviewReqIdRef = useRef(0);
 
   // Tự động đồng bộ chi nhánh theo tài khoản đang đăng nhập
   useEffect(() => {
@@ -156,7 +161,8 @@ export default function AdminBOMPage() {
     if (!session?.branchId) return;
     try {
       const res = await apiClient.get<DailyReportData>(
-        `/reports/daily?branchId=${session.branchId}&range=today`
+        `/reports/daily?branchId=${session.branchId}&range=today`,
+        { token: session.token }
       );
       if (res?.success && res.data) {
         setDailyReport(res.data);
@@ -164,23 +170,53 @@ export default function AdminBOMPage() {
     } catch {
       // Fallback sang tính toán từ store local nếu offline
     }
-  }, [session?.branchId]);
+  }, [session?.branchId, session?.token]);
 
   // Tải thống kê tổng quan toàn hệ thống (Chỉ xem - Read-Only)
   const fetchSystemOverview = useCallback(async (range: ReportRange) => {
     if (!session) return;
+    const reqId = ++overviewReqIdRef.current;
     setIsLoadingOverview(true);
+    setOverviewError(null);
     try {
       const res = await apiClient.get<SystemOverviewData>(
-        `/reports/system-overview?range=${range}`
+        `/reports/system-overview?range=${range}`,
+        { token: session.token }
       );
+      if (reqId !== overviewReqIdRef.current) return;
       if (res?.success && res.data) {
         setSystemOverview(res.data);
+        setOverviewError(null);
+      } else {
+        setSystemOverview(null);
+        setOverviewError({
+          message: res?.message || 'Backend trả về dữ liệu thống kê không hợp lệ.',
+        });
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (reqId !== overviewReqIdRef.current) return;
       console.warn('Không thể tải thống kê toàn hệ thống:', err);
+      const status = typeof err?.status === 'number' ? err.status : undefined;
+      let message =
+        err?.message ||
+        'Không thể kết nối tới Backend API để tải thống kê toàn hệ thống. Vui lòng kiểm tra kết nối máy chủ.';
+
+      if (status === 401) {
+        message =
+          'Phiên đăng nhập đã hết hạn hoặc chưa xác thực JWT với Backend. Vui lòng đăng nhập lại.';
+      } else if (status === 403) {
+        message = 'Tài khoản hiện tại không có quyền xem báo cáo thống kê toàn hệ thống.';
+      } else if (status === 404) {
+        message =
+          'Backend API đang chạy chưa cập nhật endpoint /api/reports/system-overview (vui lòng bấm Manual Deploy bản mới nhất trên Render).';
+      }
+
+      setSystemOverview(null);
+      setOverviewError({ status, message });
     } finally {
-      setIsLoadingOverview(false);
+      if (reqId === overviewReqIdRef.current) {
+        setIsLoadingOverview(false);
+      }
     }
   }, [session]);
 
@@ -836,8 +872,45 @@ export default function AdminBOMPage() {
                 <p className="text-xs">Đang tổng hợp thống kê toàn chuỗi...</p>
               </div>
             ) : !systemOverview ? (
-              <div className="p-10 rounded-3xl bg-slate-900 border border-slate-800 text-center text-slate-400 text-xs">
-                Chưa kết nối được Backend API để tải thống kê toàn hệ thống. Vui lòng kiểm tra kết nối máy chủ.
+              <div className="p-10 rounded-3xl bg-slate-900 border border-slate-800 flex flex-col items-center justify-center text-center">
+                <div className="w-11 h-11 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center justify-center mb-3">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="flex items-center gap-2 mb-1.5">
+                  <h3 className="text-sm font-bold text-white">
+                    Không thể tải thống kê toàn hệ thống
+                  </h3>
+                  {overviewError?.status && (
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                      HTTP {overviewError.status}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-400 max-w-md mb-5 leading-relaxed">
+                  {overviewError?.message ||
+                    'Chưa kết nối được Backend API để tải thống kê toàn hệ thống. Vui lòng kiểm tra kết nối máy chủ.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  {overviewError?.status === 401 && (
+                    <button
+                      onClick={() => {
+                        logout();
+                        router.push('/login');
+                      }}
+                      className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer"
+                    >
+                      Đăng nhập lại
+                    </button>
+                  )}
+                  <button
+                    onClick={() => fetchSystemOverview(reportRange)}
+                    disabled={isLoadingOverview}
+                    className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingOverview ? 'animate-spin' : ''}`} />
+                    <span>Thử lại</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <>

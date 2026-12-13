@@ -47,6 +47,13 @@ export async function apiRequest<T = any>(
   if (!staffToken && typeof window !== 'undefined') {
     try {
       staffToken = localStorage.getItem('pos_kds_access_token') || undefined;
+      if (!staffToken) {
+        const persistedAuth = localStorage.getItem('pos_kds_staff_session_v3');
+        if (persistedAuth) {
+          const parsed = JSON.parse(persistedAuth);
+          staffToken = parsed?.state?.token || parsed?.state?.session?.token || undefined;
+        }
+      }
     } catch {
       // Bỏ qua lỗi truy cập storage
     }

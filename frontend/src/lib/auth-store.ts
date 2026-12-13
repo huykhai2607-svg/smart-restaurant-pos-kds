@@ -255,6 +255,14 @@ export const useAuthStore = create<AuthState>()(
       storage: createJSONStorage(() => localStorage),
       onRehydrateStorage: () => (state) => {
         if (state) {
+          const hydratedToken = state.token || state.session?.token;
+          if (hydratedToken && typeof window !== 'undefined') {
+            try {
+              localStorage.setItem(TOKEN_STORAGE_KEY, hydratedToken);
+            } catch {
+              // Bỏ qua lỗi truy cập storage
+            }
+          }
           state.setHydrated(true);
         } else {
           useAuthStore.getState().setHydrated(true);
